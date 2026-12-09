@@ -36,6 +36,8 @@ type targetStore interface {
 	// BlockRules returns the asset block rules that apply to the scope: the
 	// global ones and, for a task, its own. Allow rules play no role in the gate.
 	BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error)
+	// EngagementScope returns the HackerOne scope of the ref's engagement, if set.
+	EngagementScope(scope db.TargetScopeRef) (db.EngagementScope, bool, error)
 	// ActivePins returns the active pins that may cover (host, port) in scope,
 	// the pin on the exact port first.
 	ActivePins(scope db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error)
@@ -57,6 +59,10 @@ func (s dbTargetStore) BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptR
 		return nil, err
 	}
 	return append(rules, block...), nil
+}
+
+func (s dbTargetStore) EngagementScope(scope db.TargetScopeRef) (db.EngagementScope, bool, error) {
+	return s.d.EngagementScopeFor(scope)
 }
 
 func (s dbTargetStore) ActivePins(scope db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error) {
@@ -158,6 +164,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	if err != nil {
 		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the asset rules could not be read: "+err.Error())
 	}
+	engScope, engFound, engErr := i.targets.EngagementScope(c.ref)
+	if engErr != nil {
+		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the engagement scope could not be read: "+engErr.Error())
+	}
 	ex, err := i.loadExemptions()
 	if err != nil {
 		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the exemption list could not be read: "+err.Error())
@@ -193,6 +203,11 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		if rule, hit := blockRule(rules, ct); hit {
 			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason()))
 		}
+		if engFound {
+			if reason, blocked := scopeBlockReason(engScope, ct); blocked {
+				return c.block(TargetRuleBlocked, "rule_blocked", ct, reason)
+			}
+		}
 	}
 	// Only then are the names resolved, and the rules matched on the addresses.
 	// A name the configuration exempts is never resolved.
@@ -203,6 +218,11 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		c.resolve(ct, c.fresh)
 		if rule, hit := blockRule(rules, ct); hit {
 			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
+		}
+		if engFound {
+			if reason, blocked := scopeBlockReason(engScope, ct); blocked {
+				return c.block(TargetRuleBlocked, "rule_blocked", ct, reason)
+			}
 		}
 	}
 
@@ -251,6 +271,11 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			}
 			if rule, hit := blockRule(rules, ct); hit {
 				return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
+			}
+			if engFound {
+				if reason, blocked := scopeBlockReason(engScope, ct); blocked {
+					return c.block(TargetRuleBlocked, "rule_blocked", ct, reason)
+				}
 			}
 			pin = coveringPin(pins, ct.ips, nameOnly)
 		}
@@ -359,6 +384,36 @@ func (c *targetCheck) pinUsed(ct *checkedTarget, pin *db.TargetPin, nameOnly boo
 	t := ct.audit("pin_match")
 	t.PinID, t.PinVersion, t.PinnedIPs, t.NameOnlyEffective = pin.ID, pin.Version, pin.PinnedIPs, pin.NameOnlyEffective || nameOnly
 	c.log("allowed", fmt.Sprintf("Target %s is covered by pin v%d of %s.", ct.Target, pin.Version, c.scope.scopeName()), "", t)
+}
+
+// scopeBlockReason applies a HackerOne engagement scope to one target:
+// explicit out-of-scope entries always block; when in-scope entries exist a
+// target matching none blocks, except an unresolved domain that may still
+// match an IP/CIDR entry once resolved.
+func scopeBlockReason(sc db.EngagementScope, ct *checkedTarget) (string, bool) {
+	var domains []string
+	ips := ct.ips
+	switch ct.Kind {
+	case TargetDomain:
+		domains = []string{ct.Host}
+	case TargetCIDR:
+		if p, err := netip.ParsePrefix(ct.Host); err == nil {
+			ips = []string{ct.Host, p.Addr().String()}
+		}
+	}
+	if e, hit := sc.OutMatch(domains, ips); hit {
+		return fmt.Sprintf("%s is outside the HackerOne scope of engagement %s. %s is explicitly out of scope.", ct.Target, sc.Handle, e.Identifier), true
+	}
+	if len(sc.InScope) == 0 {
+		return "", false
+	}
+	if _, hit := sc.InMatch(domains, ips); hit {
+		return "", false
+	}
+	if ct.Kind == TargetDomain && len(ct.ips) == 0 && sc.HasIPEntries() {
+		return "", false
+	}
+	return fmt.Sprintf("%s is not in the HackerOne scope of engagement %s.", ct.Target, sc.Handle), true
 }
 
 // blockRule matches the asset block rules against a target: its name, and its

@@ -27,7 +27,8 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Textarea } from "@/components/ui/textarea";
 import { useEngagementSelection, useEngagements } from "@/hooks/use-engagement";
 import { intlLocale, t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, http } from "@/lib/api";
+import { EngagementBounty } from "./engagement-bounty";
 import type { EngagementWithStats } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -54,6 +55,9 @@ export default function EngagementsPage() {
   const [form, setForm] = React.useState<FormState>(emptyForm);
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState<EngagementWithStats | null>(null);
+  const [h1Handle, setH1Handle] = React.useState("");
+  const [h1Preview, setH1Preview] = React.useState<{ handle: string; inCount: number; outCount: number; ids: string[] } | null>(null);
+  const [h1Busy, setH1Busy] = React.useState(false);
 
   const selectedEngagement = engagements.find((e) => selectedId !== "0" && String(e.id) === selectedId) ?? null;
 
@@ -63,6 +67,8 @@ export default function EngagementsPage() {
 
   function openAdd() {
     setEditing(null);
+    setH1Handle("");
+    setH1Preview(null);
     setForm(emptyForm);
     setOpen(true);
   }
@@ -71,6 +77,30 @@ export default function EngagementsPage() {
     setEditing(e);
     setForm({ name: e.name, description: e.description ?? "" });
     setOpen(true);
+  }
+
+  async function loadH1Preview() {
+    const handle = h1Handle.trim().toLowerCase();
+    if (!handle) return;
+    setH1Busy(true);
+    try {
+      const res = await http<{
+        in_count: number;
+        out_count: number;
+        scope: { in_scope?: { identifier: string }[] };
+      }>("/engagements/hackerone/preview", { method: "POST", body: JSON.stringify({ handle }) });
+      setH1Preview({
+        handle,
+        inCount: res.in_count,
+        outCount: res.out_count,
+        ids: (res.scope.in_scope ?? []).slice(0, 10).map((e) => e.identifier),
+      });
+    } catch (e) {
+      setH1Preview(null);
+      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setH1Busy(false);
+    }
   }
 
   async function saveForm() {
@@ -84,7 +114,11 @@ export default function EngagementsPage() {
         await api.engagements.update(editing.id, form.name.trim(), form.description.trim());
         toast.success(t("Saved"));
       } else {
-        await api.engagements.create(form.name.trim(), form.description.trim());
+        await api.engagements.create(
+          form.name.trim(),
+          form.description.trim(),
+          h1Preview && h1Preview.handle === h1Handle.trim().toLowerCase() ? h1Handle.trim() : undefined,
+        );
         toast.success(t("Engagement created"));
         setOpen(false);
       }
@@ -233,6 +267,7 @@ export default function EngagementsPage() {
             <span className="text-muted-foreground text-sm">{t("timeline, review queue and handoff brief")}</span>
           </div>{" "}
           <EngagementDetail engagement={selectedEngagement} />
+          <EngagementBounty engagement={selectedEngagement} onReload={reload} />
         </div>
       )}
 
@@ -262,6 +297,31 @@ export default function EngagementsPage() {
                   onChange={(ev) => setF({ description: ev.target.value })}
                 />
               </div>
+              {!editing && (
+                <div className="grid gap-2">
+                  <Label htmlFor="e-h1">{t("HackerOne program handle (optional)")}</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="e-h1"
+                      placeholder="program-handle"
+                      value={h1Handle}
+                      onChange={(ev) => {
+                        setH1Handle(ev.target.value);
+                        setH1Preview(null);
+                      }}
+                    />
+                    <Button type="button" variant="outline" disabled={h1Busy || !h1Handle.trim()} onClick={() => void loadH1Preview()}>
+                      {h1Busy ? t("Loading…") : t("Load scope")}
+                    </Button>
+                  </div>
+                  {h1Preview && (
+                    <p role="status" className="text-muted-foreground text-sm">
+                      {h1Preview.inCount} in scope, {h1Preview.outCount} out of scope
+                      {h1Preview.ids.length > 0 ? `: ${h1Preview.ids.join(", ")}` : ""}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
             <div className="pt-2 pb-6">
               <Button onClick={saveForm} disabled={saving}>

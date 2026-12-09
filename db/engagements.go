@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -24,9 +25,12 @@ type Engagement struct {
 	Description string `json:"description"`
 	// CompanyID is the legacy company binding; nil = unbound. Traffic scoping
 	// resolves the engagement's scope domains through it (see EngagementScopeDomains).
-	CompanyID *int64    `json:"company_id,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	CompanyID       *int64          `json:"company_id,omitempty"`
+	HackerOneHandle string          `json:"hackerone_handle"`
+	Scope           json.RawMessage `json:"scope"`
+	Rules           string          `json:"rules"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
 }
 
 // EngagementStats aggregates the engagement's live tasks and their findings.
@@ -115,6 +119,7 @@ func validateEngagementInput(name, description string) (string, string, error) {
 func (s *EngagementStore) ListEngagements() ([]EngagementWithStats, error) {
 	rows, err := s.db.Query(`
 SELECT e.id, e.name, e.description, e.company_id, e.created_at, e.updated_at,
+       e.hackerone_handle, e.scope, e.rules,
        COUNT(t.id),
        COUNT(t.id) FILTER (WHERE t.status IN ('running','queued')),
        COUNT(t.id) FILTER (WHERE t.status IN ('done')),
@@ -139,7 +144,7 @@ ORDER BY e.id DESC`)
 	var out []EngagementWithStats
 	for rows.Next() {
 		var e EngagementWithStats
-		if err := rows.Scan(&e.ID, &e.Name, &e.Description, &e.CompanyID, &e.CreatedAt, &e.UpdatedAt,
+		if err := rows.Scan(&e.ID, &e.Name, &e.Description, &e.CompanyID, &e.CreatedAt, &e.UpdatedAt, &e.HackerOneHandle, &e.Scope, &e.Rules,
 			&e.Stats.TasksTotal, &e.Stats.TasksRunning, &e.Stats.TasksDone, &e.Stats.TasksFailed,
 			&e.Stats.Findings.Critical, &e.Stats.Findings.High, &e.Stats.Findings.Medium, &e.Stats.Findings.Low); err != nil {
 			return nil, err
@@ -169,6 +174,43 @@ RETURNING id, name, description, created_at, updated_at`,
 		return nil, err
 	}
 	return &e, nil
+}
+
+// CreateEngagementH1 inserts an engagement with HackerOne scope fields set.
+func (d *DB) CreateEngagementH1(name, description, handle, scopeJSON, rules string) (*Engagement, error) {
+	name, nkey, err := validateEngagementInput(name, description)
+	if err != nil {
+		return nil, err
+	}
+	var e Engagement
+	err = d.QueryRow(`
+INSERT INTO engagements(name, nkey, description, hackerone_handle, scope, rules)
+VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+RETURNING id, name, description, company_id, hackerone_handle, scope, rules, created_at, updated_at`,
+		name, nkey, strings.TrimSpace(description), handle, scopeJSON, rules).
+		Scan(&e.ID, &e.Name, &e.Description, &e.CompanyID, &e.HackerOneHandle, &e.Scope, &e.Rules, &e.CreatedAt, &e.UpdatedAt)
+	if engagementUniqueViolation(err) {
+		return nil, ErrEngagementNameConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// SetEngagementHackerOne replaces (or clears, with empty handle) the scope fields.
+func (d *DB) SetEngagementHackerOne(id int64, handle, scopeJSON, rules string) error {
+	if id <= 0 {
+		return ErrEngagementInvalid
+	}
+	res, err := d.Exec(`UPDATE engagements SET hackerone_handle=$2, scope=$3::jsonb, rules=$4 WHERE id=$1`, id, handle, scopeJSON, rules)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrEngagementNotFound
+	}
+	return nil
 }
 
 // UpdateEngagement changes name and/or description. An empty name keeps the
@@ -257,7 +299,7 @@ func (s *EngagementStore) SetTaskEngagement(taskID int64, engagementID *int64) e
 }
 
 // engagementCols is the shared select for single-engagement fetches.
-const engagementCols = `id, name, description, company_id, created_at, updated_at`
+const engagementCols = `id, name, description, company_id, hackerone_handle, scope, rules, created_at, updated_at`
 
 // GetEngagement returns one engagement (nil if missing).
 func (s *EngagementStore) GetEngagement(id int64) (*Engagement, error) {
@@ -266,7 +308,7 @@ func (s *EngagementStore) GetEngagement(id int64) (*Engagement, error) {
 	}
 	var e Engagement
 	err := s.db.QueryRow(`SELECT `+engagementCols+` FROM engagements WHERE id=$1`, id).
-		Scan(&e.ID, &e.Name, &e.Description, &e.CompanyID, &e.CreatedAt, &e.UpdatedAt)
+		Scan(&e.ID, &e.Name, &e.Description, &e.CompanyID, &e.HackerOneHandle, &e.Scope, &e.Rules, &e.CreatedAt, &e.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

@@ -826,6 +826,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/engagements/{id}/review", s.reviewEngagement)
 	mux.HandleFunc("GET /api/engagements/{id}/brief", s.engagementBrief)
 	mux.HandleFunc("GET /api/engagements/{id}/queue", s.engagementQueue)
+	mux.HandleFunc("POST /api/engagements/hackerone/preview", s.hackerOnePreview)
+	mux.HandleFunc("POST /api/engagements/{id}/hackerone/load", s.hackerOneLoad)
+	mux.HandleFunc("GET /api/engagements/{id}/bugs", s.listBugs)
+	mux.HandleFunc("POST /api/engagements/{id}/bugs", s.createBug)
+	mux.HandleFunc("PATCH /api/engagements/{id}/bugs/{bid}", s.updateBug)
+	mux.HandleFunc("GET /api/bug-templates", s.listBugTemplates)
+	mux.HandleFunc("POST /api/bug-templates", s.createBugTemplate)
+	mux.HandleFunc("PATCH /api/bug-templates/{id}", s.updateBugTemplate)
+	mux.HandleFunc("DELETE /api/bug-templates/{id}", s.deleteBugTemplate)
 	mux.HandleFunc("POST /api/tasks/category/batch", s.updateTasksCategoryBatch)
 	mux.HandleFunc("GET /api/task-templates", s.pgListTaskTemplates)
 	mux.HandleFunc("POST /api/task-templates", s.pgCreateTaskTemplate)
@@ -4203,12 +4212,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoiseProfile *string `json:"noise_profile"`
 		// Mullvad userspace WireGuard proxy. MullvadKey is a sealed secret: null = keep,
 		// "__masked__" = keep, "" = clear. Relay/ConfigPath are plain strings.
-		MullvadEnabled  *bool   `json:"mullvad_proxy_enabled"`
-		MullvadPort     *uint16 `json:"mullvad_proxy_port"`
-		MullvadKey      *string `json:"mullvad_private_key"`
-		MullvadRelay    *string `json:"mullvad_relay"`
-		MullvadAddress  *string `json:"mullvad_address"` // tunnel interface IP (bare IPv4)
-		MullvadMode     *string `json:"mullvad_mode"`    // auto|kernel|netstack ("" = auto)
+		MullvadEnabled *bool   `json:"mullvad_proxy_enabled"`
+		MullvadPort    *uint16 `json:"mullvad_proxy_port"`
+		MullvadKey     *string `json:"mullvad_private_key"`
+		MullvadRelay   *string `json:"mullvad_relay"`
+		MullvadAddress *string `json:"mullvad_address"` // tunnel interface IP (bare IPv4)
+		MullvadMode    *string `json:"mullvad_mode"`    // auto|kernel|netstack ("" = auto)
 		// Direct-egress override: on tears Mullvad + global WG down and bypasses
 		// the global proxy (stored values kept, restored on toggle-off); off
 		// re-arms the watchdogs, which rebuild stored tunnels within a tick.

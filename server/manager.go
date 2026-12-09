@@ -1785,7 +1785,16 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 // Enabled reads the task's opt-in flag on every call, so a switch through the
 // API takes effect on the next tool call.
 func (t *Task) targetScope(wait time.Duration) intercept.TargetScope {
-	return intercept.TargetScope{TaskID: t.ID, Enabled: t.targetGate.Load, WaitBound: wait, Interceptor: t.interceptor}
+	return intercept.TargetScope{TaskID: t.ID, WaitBound: wait, Interceptor: t.interceptor, Enabled: func() bool {
+		if t.targetGate.Load() {
+			return true
+		}
+		id, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil || t.Store == nil {
+			return false
+		}
+		return t.Store.HasEngagementScopeForTask(id)
+	}}
 }
 
 // searchBackendEndpoints are the endpoints of the search backends. The

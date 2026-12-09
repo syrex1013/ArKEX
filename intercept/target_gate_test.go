@@ -17,13 +17,15 @@ import (
 // fakeStore is the gate's store without a database. approve and revoke do what
 // the decide endpoint and the revoke route do to the pins.
 type fakeStore struct {
-	mu     sync.Mutex
-	rules  []db.AssetInterceptRule
-	pins   []*db.TargetPin
-	exempt []db.TargetExemption
-	fail   map[string]error // by method name
-	reads  int
-	logged []db.TargetDecision
+	mu       sync.Mutex
+	rules    []db.AssetInterceptRule
+	pins     []*db.TargetPin
+	exempt   []db.TargetExemption
+	fail     map[string]error // by method name
+	reads    int
+	logged   []db.TargetDecision
+	engScope db.EngagementScope
+	engFound bool
 }
 
 func (s *fakeStore) read(method string) error {
@@ -35,6 +37,10 @@ func (s *fakeStore) read(method string) error {
 
 func (s *fakeStore) BlockRules(db.TargetScopeRef) ([]db.AssetInterceptRule, error) {
 	return s.rules, s.read("BlockRules")
+}
+
+func (s *fakeStore) EngagementScope(db.TargetScopeRef) (db.EngagementScope, bool, error) {
+	return s.engScope, s.engFound, s.read("EngagementScope")
 }
 
 func (s *fakeStore) ActivePins(_ db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error) {
@@ -1064,4 +1070,36 @@ func TestSystemResolverAndLimits(t *testing.T) {
 	if !slices.Contains(res.ips, "127.0.0.1") && !slices.Contains(res.ips, "::1") {
 		t.Fatalf("localhost = %v, want a loopback address", res.ips)
 	}
+}
+
+func TestEngagementScopeBlocksOutOfScope(t *testing.T) {
+	g := newGate(t)
+	g.store.engFound = true
+	g.store.engScope = db.EngagementScope{
+		Source: "hackerone", Handle: "example",
+		InScope:  []db.EngagementScopeEntry{{Identifier: "*.example.com", AssetType: "WILDCARD", Bounty: true}, {Identifier: "203.0.113.0/24", AssetType: "CIDR"}},
+		OutScope: []db.EngagementScopeEntry{{Identifier: "internal.example.com", AssetType: "DOMAIN"}},
+	}
+	g.res.set("app.example.com", "203.0.113.7")
+	g.res.set("other.test", "198.51.100.9")
+	g.res.set("sneaky.test", "203.0.113.8")
+	g.res.set("app.example.com.evil.test", "198.51.100.9")
+
+	g.blocked("explicit out of scope", TargetRuleBlocked, g.fetch("https://internal.example.com/"))
+	res := g.blocked("not in scope", TargetRuleBlocked, g.fetch("https://other.test/"))
+	if !strings.Contains(res.Reason, "not in the HackerOne scope") {
+		t.Fatalf("reason = %q, want not-in-scope", res.Reason)
+	}
+	// In-scope wildcard goes to the pin-request path, not a scope block.
+	g.requests("in scope wildcard", g.fetch(appURL))
+	// Domain resolving into an in-scope CIDR is allowed to the pin path.
+	g.requests("in scope by resolved CIDR", g.fetch("https://sneaky.test/"))
+	// Wildcard must not suffix-match an attacker domain.
+	res = g.blocked("suffix trick", TargetRuleBlocked, g.fetch("https://app.example.com.evil.test/"))
+	if !strings.Contains(res.Reason, "not in the HackerOne scope") {
+		t.Fatalf("suffix trick reason = %q", res.Reason)
+	}
+	// Without a scope the same other.test target is not scope-blocked.
+	g.store.engFound = false
+	g.requests("unscoped", g.fetch("https://other.test/"))
 }

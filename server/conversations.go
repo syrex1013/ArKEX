@@ -606,8 +606,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// The conversation's opt-in flag is the one read when the turn started: a
 	// switch through the API applies from the next turn.
 	gate := c.TargetGate
-	gctx := intercept.WithTargetScope(ctx, intercept.TargetScope{ConversationID: c.ID, Enabled: func() bool { return gate },
-		WaitBound: intercept.DefaultTargetWaitBound, Interceptor: s.m.interceptor})
+	gctx := intercept.WithTargetScope(ctx, intercept.TargetScope{ConversationID: c.ID, WaitBound: intercept.DefaultTargetWaitBound, Interceptor: s.m.interceptor, Enabled: func() bool {
+		return gate || pg.HasEngagementScope(db.TargetScopeRef{ConversationID: c.ID})
+	}})
 	// On a manual stop ctx is cancelled; Chat already emits a clean "stopped by the user"
 	// step, so skip the raw-error entry — only surface genuine failures.
 	if _, err := ca.Chat(gctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {

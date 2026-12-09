@@ -49,6 +49,16 @@ export interface Engagement {
   id: number;
   name: string;
   description: string;
+  hackerone_handle?: string;
+  scope?: {
+    source?: string;
+    handle?: string;
+    fetched_at?: string;
+    in_scope?: { identifier: string; asset_type: string; bounty?: boolean }[];
+    out_scope?: { identifier: string; asset_type: string; bounty?: boolean }[];
+    unsupported?: number;
+  } | null;
+  rules?: string;
   created_at: string;
   updated_at: string;
 }

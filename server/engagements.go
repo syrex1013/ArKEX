@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -14,8 +15,9 @@ import (
 const maxEngagementRequestBytes = 16 << 10
 
 type engagementRequest struct {
-	Name        *string `json:"name"`
-	Description *string `json:"description"`
+	Name            *string `json:"name"`
+	HackerOneHandle *string `json:"hackerone_handle"`
+	Description     *string `json:"description"`
 }
 
 func decodeEngagementRequest(w http.ResponseWriter, r *http.Request) (*engagementRequest, bool) {
@@ -83,7 +85,29 @@ func (s *Server) createEngagement(w http.ResponseWriter, r *http.Request) {
 	if request.Description != nil {
 		description = *request.Description
 	}
-	item, err := pg.CreateEngagement(name, description)
+	h1Handle, h1Scope, h1Rules := "", "{}", ""
+	if request.HackerOneHandle != nil && *request.HackerOneHandle != "" {
+		handle, valid := normalizeH1Handle(*request.HackerOneHandle)
+		if !valid {
+			writeErr(w, 400, "Invalid HackerOne program handle")
+			return
+		}
+		h1Handle = handle
+		sc, policy, err := fetchHackerOne(r.Context(), handle)
+		if err != nil {
+			writeH1FetchErr(w, handle, err)
+			return
+		}
+		raw, _ := json.Marshal(sc)
+		h1Scope, h1Rules = string(raw), policy
+	}
+	var item *db.Engagement
+	var err error
+	if h1Handle != "" {
+		item, err = pg.CreateEngagementH1(name, description, h1Handle, h1Scope, h1Rules)
+	} else {
+		item, err = pg.CreateEngagement(name, description)
+	}
 	if err != nil {
 		writeEngagementError(w, err)
 		return

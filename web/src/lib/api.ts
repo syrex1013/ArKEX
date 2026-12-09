@@ -1593,7 +1593,8 @@ export const api = {
   // ---- Engagements ----
   engagements: {
     list: () => get<{ engagements: EngagementWithStats[] }>(`/engagements`),
-    create: (name: string, description: string) => post<Engagement>(`/engagements`, { name, description }),
+    create: (name: string, description: string, hackeroneHandle?: string) =>
+      post<Engagement>(`/engagements`, { name, description, ...(hackeroneHandle ? { hackerone_handle: hackeroneHandle } : {}) }),
     update: (id: number, name: string, description: string) =>
       patch<Engagement>(`/engagements/${id}`, { name, description }),
     remove: (id: number) => del(`/engagements/${id}`),

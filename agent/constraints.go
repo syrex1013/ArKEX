@@ -15,9 +15,30 @@ func constraintBlock(ts *db.ExplorationStore) string {
 	if ts == nil {
 		return ""
 	}
+	var prefix strings.Builder
+	if sc, rules, found := ts.EngagementScopeForExploration(); found {
+		prefix.WriteString("\n\n[HackerOne engagement scope (highest priority): stay strictly inside this scope; the target gate blocks anything outside it]")
+		if len(sc.InScope) > 0 {
+			ids := make([]string, 0, len(sc.InScope))
+			for _, e := range sc.InScope {
+				ids = append(ids, e.Identifier)
+			}
+			prefix.WriteString("\nIn scope: " + strings.Join(ids, ", "))
+		}
+		if len(sc.OutScope) > 0 {
+			ids := make([]string, 0, len(sc.OutScope))
+			for _, e := range sc.OutScope {
+				ids = append(ids, e.Identifier)
+			}
+			prefix.WriteString("\nOut of scope: " + strings.Join(ids, ", "))
+		}
+		if strings.TrimSpace(rules) != "" {
+			prefix.WriteString("\nProgram rules:\n" + rules)
+		}
+	}
 	rows, err := ts.ListConstraints()
-	if err != nil || len(rows) == 0 {
-		return ""
+	if err != nil {
+		return prefix.String()
 	}
 	var allow, deny []string
 	for _, c := range rows {
@@ -32,7 +53,7 @@ func constraintBlock(ts *db.ExplorationStore) string {
 		}
 	}
 	if len(allow) == 0 && len(deny) == 0 {
-		return ""
+		return prefix.String()
 	}
 	var b strings.Builder
 	b.WriteString("\n\n[Operation constraints (highest priority, above every exploration/expansion heuristic below; before generating any intent or executing any action you must first self-check for violations — if it violates a constraint, do not proceed)]:")
@@ -45,5 +66,5 @@ func constraintBlock(ts *db.ExplorationStore) string {
 		b.WriteString(strings.Join(deny, "\n"))
 	}
 	b.WriteString("\n(Discovering a new target/port/host outside the constraints does not grant authorization: unless it falls within the allowed range above, record it as an out-of-scope fact and skip it — do not spawn intents or execute actions for it.)")
-	return b.String()
+	return prefix.String() + b.String()
 }
