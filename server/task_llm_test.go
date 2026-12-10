@@ -151,6 +151,36 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 	}
 }
 
+// Modal plan-credits / Gemini quota 429s must fail fast (no same-provider retry);
+// generic 500/connect stay retryable.
+func TestIsQuotaError(t *testing.T) {
+	t.Parallel()
+	modal := errors.New("HTTP status 429: Plan credits cannot be applied to shared endpoint usage. Add a payment method or increase your spend limit")
+	gemini := errors.New("HTTP status 429: You exceeded your current quota")
+	for _, err := range []error{modal, gemini} {
+		if !isQuotaError(err) {
+			t.Errorf("expected quota classification for %q", err)
+		}
+		if isRetryableStreamError(err) {
+			t.Errorf("quota error must not same-provider retry: %q", err)
+		}
+	}
+	for _, err := range []error{
+		errors.New("HTTP status 500: internal server error"),
+		errors.New("dial tcp: connection refused"),
+	} {
+		if isQuotaError(err) {
+			t.Errorf("unexpected quota classification for %q", err)
+		}
+		if !isRetryableStreamError(err) {
+			t.Errorf("transient error must stay retryable: %q", err)
+		}
+	}
+	if isQuotaError(nil) {
+		t.Error("nil error must not be classified as quota")
+	}
+}
+
 func TestTaskDTOUsesEmptyArrays(t *testing.T) {
 	t.Parallel()
 	dto := taskDTO(&Task{ID: "7"}, "created")
@@ -550,6 +580,39 @@ func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 	}
 	if provider.calls != 1 {
 		t.Fatalf("deterministic 4xx must not be retried: provider calls=%d, want 1", provider.calls)
+	}
+}
+
+// Billing/plan quota 429s skip same-provider retries and mark the profile exhausted
+// so failover can advance — unlike ordinary transient 429/5xx retries.
+func TestTaskLLMStreamDoesNotRetryQuotaError(t *testing.T) {
+	defer withZeroRetryBackoff()()
+	cases := []string{
+		`HTTP status 429: Plan credits cannot be applied to shared endpoint usage. Add a payment method or increase your spend limit`,
+		`HTTP status 429: You exceeded your current quota`,
+	}
+	for _, msg := range cases {
+		provider := &flakyThenOKProvider{failCount: 99, failErr: errors.New(msg)}
+		exhausted := 0
+		hooks := taskLLMStreamHooks{
+			current: func(ctx context.Context) (taskLLMSelection, error) {
+				return taskLLMSelection{profileID: 11, provider: provider}, nil
+			},
+			exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+				exhausted++
+				return db.TaskLLMTransition{Advanced: true, ChainExhausted: true}, nil
+			},
+		}
+		_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+		if err == nil {
+			t.Fatalf("expected quota error to surface for %q", msg)
+		}
+		if provider.calls != 1 {
+			t.Fatalf("quota error must not same-provider retry (%q): calls=%d, want 1", msg, provider.calls)
+		}
+		if exhausted != 1 {
+			t.Fatalf("quota error must trip failover exhaust (%q): exhausted=%d, want 1", msg, exhausted)
+		}
 	}
 }
 

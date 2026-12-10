@@ -83,6 +83,63 @@ func TestCompactorCompressDoesNotSendThinkingDisabled(t *testing.T) {
 	}
 }
 
+// Regression: reasoning models (GLM-class) can return thinking-only empty
+// visible text. Compaction must retry once with thinking disabled instead of
+// repeating the identical request and failing with "empty body from model".
+func TestCompactorCompressRetriesThinkingDisabledOnEmptyBody(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		bodies []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		mu.Lock()
+		bodies = append(bodies, m)
+		n := len(bodies)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"still thinking"}],"stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":4096}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"text","text":"Recovered summary (#10,#11)."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":6}}`))
+	}))
+	defer srv.Close()
+
+	prov, err := llm.NewProvider(llm.Config{
+		Format:  llm.FormatAnthropic,
+		BaseURL: srv.URL,
+		APIKey:  "test-key",
+		Model:   "claude-sonnet-5-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewCompactor(prov, "claude-sonnet-5-5")
+	g, b, nodes := sampleCompactionInputs()
+	got, err := c.compress(context.Background(), g, b, nodes)
+	if err != nil {
+		t.Fatalf("compress failed: %v", err)
+	}
+	if got != "Recovered summary (#10,#11)." {
+		t.Fatalf("unexpected compressed body: %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(bodies))
+	}
+	if th, ok := bodies[1]["thinking"].(map[string]any); !ok || th["type"] != "disabled" {
+		t.Fatalf("retry must disable thinking, got %+v", bodies[1]["thinking"])
+	}
+	if mt, ok := bodies[1]["max_tokens"].(float64); !ok || mt != 16384 {
+		t.Fatalf("retry must raise output cap, got %+v", bodies[1]["max_tokens"])
+	}
+}
+
 // Regression for #550: if a profile itself sets ThinkingType="disabled" and the
 // provider returns the Anthropic 400 requesting thinking.type="between_tools",
 // compaction retries once with "between_tools" and succeeds.

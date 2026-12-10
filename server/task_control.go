@@ -86,6 +86,23 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 	return "resume"
 }
 
+// persistedControlStatus decides the tasks.status text for pause/resume so the
+// DB column matches the control API. Terminal rows must not be resurrected
+// (ok=false); deleting is gated by the caller before this runs.
+func persistedControlStatus(action, current string) (status string, ok bool) {
+	if isTerminalStatus(current) {
+		return "", false
+	}
+	switch action {
+	case "pause":
+		return "paused", true
+	case "resume":
+		return "running", true
+	default:
+		return "", false
+	}
+}
+
 // applyTaskControl is shared by the single and batch endpoints. Task resume is
 // deliberately limited to paused tasks; reruns and finding follow-ups use
 // admitTask directly when they need to revive a terminal task.
@@ -129,6 +146,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			}
 			return out, err
 		}
+		// ApplyTaskPause only flips paused=t; sync status text so reload/API agree.
+		if status, ok := persistedControlStatus("pause", lifecycle.Status); ok {
+			if err := s.m.SetTaskStatus(t.ID, status); err != nil {
+				return out, err
+			}
+		}
 		// Main Agent is independently cancellable. Only cancel its current turn
 		// after the persistent pause commits, so a failed control request is fully
 		// compensated and does not lose an otherwise valid conversation turn.
@@ -139,9 +162,16 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// Admission lifts the pause through Engine.Resume, or keeps it as the
 		// queue barrier until the task is dequeued. Then the operator's resume
 		// also clears the planner recovery state.
+		lifecycle := t.lifecycleSnapshot()
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
+		}
+		// Admission preserves prior non-terminal status (e.g. created); force running.
+		if status, ok := persistedControlStatus("resume", lifecycle.Status); ok {
+			if err := s.m.SetTaskStatus(t.ID, status); err != nil {
+				return out, err
+			}
 		}
 		if s.engine.beginTaskOperation(t.ID) {
 			s.engine.ResumePlanning(t)

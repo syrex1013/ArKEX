@@ -80,11 +80,46 @@ func isTaskLLMChainExhausted(err error) bool {
 	return errors.As(err, &target) && target.chainExhausted
 }
 
+// isQuotaError detects billing/plan quota failures that must not burn same-provider
+// retries. Covers Modal plan-credits 429s and Gemini "exceeded your current quota"
+// 429s so the existing quota-exhaust path can fail over to the next profile.
+// Ordinary rate-limit 429s and connect/5xx stay outside this classifier.
+func isQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if agent.IsQuotaExhaustedMessage(err.Error()) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"plan credits",
+		"payment method",
+		"spend limit",
+		"exceeded your current quota",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	// "quota" combined with 429/status — billing-style HTTP quota errors only.
+	if strings.Contains(s, "quota") && strings.Contains(s, "429") {
+		if strings.Contains(s, "rate limit") || strings.Contains(s, "rate_limit") ||
+			strings.Contains(s, "quota metric") || strings.Contains(s, "per minute") ||
+			strings.Contains(s, "per second") || strings.Contains(s, "tpm") ||
+			strings.Contains(s, "rpm") || strings.Contains(s, "too many requests") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 // isQuotaExhaustedError is intentionally strict. A generic 429, auth error,
 // network failure, or 5xx does not rotate providers; the response must explicitly
 // identify quota, credits, billing balance, or payment exhaustion.
 func isQuotaExhaustedError(err error) bool {
-	return err != nil && agent.IsQuotaExhaustedMessage(err.Error())
+	return isQuotaError(err)
 }
 
 // Consecutive-failure escalation (ouroboros cost-tier take, #99): quota
@@ -318,6 +353,7 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 			}
 			if tripped, msg := r.s.llmHealth.RecordCall(ctx, profileID, stream, committed, err); tripped {
 				log.Printf("[task-llm] profile #%d breaker tripped: %s", profileID, msg)
+				recordProviderDegradeEvent(profileID, "breaker")
 			}
 		},
 		exhaust: func(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
@@ -655,7 +691,7 @@ func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isQuotaExhaustedError(err) {
+	if isQuotaError(err) {
 		return false
 	}
 	s := strings.ToLower(err.Error())

@@ -1150,6 +1150,63 @@ func (s *Server) Handler() http.Handler {
 
 // --- handlers ---
 
+// providerDegradeEvent is one recent quota/breaker observation for /api/health.
+type providerDegradeEvent struct {
+	ProfileID int64  `json:"profile_id"`
+	Timestamp string `json:"timestamp"`
+	Kind      string `json:"kind"` // breaker | quota
+}
+
+const providerDegradeEventCap = 20
+
+var (
+	providerDegradeMu     sync.Mutex
+	providerDegradeEvents []providerDegradeEvent
+)
+
+// recordProviderDegradeEvent appends one in-memory health event (cap 20, no DB).
+func recordProviderDegradeEvent(profileID int64, kind string) {
+	if profileID == 0 || kind == "" {
+		return
+	}
+	ev := providerDegradeEvent{
+		ProfileID: profileID,
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Kind:      kind,
+	}
+	providerDegradeMu.Lock()
+	providerDegradeEvents = append(providerDegradeEvents, ev)
+	if len(providerDegradeEvents) > providerDegradeEventCap {
+		providerDegradeEvents = append([]providerDegradeEvent(nil), providerDegradeEvents[len(providerDegradeEvents)-providerDegradeEventCap:]...)
+	}
+	providerDegradeMu.Unlock()
+}
+
+func recentProviderDegradeEvents() []providerDegradeEvent {
+	providerDegradeMu.Lock()
+	defer providerDegradeMu.Unlock()
+	if len(providerDegradeEvents) == 0 {
+		return []providerDegradeEvent{}
+	}
+	out := make([]providerDegradeEvent, len(providerDegradeEvents))
+	copy(out, providerDegradeEvents)
+	return out
+}
+
+// llmProvidersDegraded reports whether any tracked breaker state is open or
+// accumulating soft failures.
+func (s *Server) llmProvidersDegraded() bool {
+	if s == nil || s.llmHealth == nil {
+		return false
+	}
+	for _, st := range s.llmHealth.Snapshot() {
+		if st.Open() || st.Fails > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // health answers without a token (requireAuth exempts it), but only a caller
 // with a valid token gets the service name and version; the web UI's top bar
 // reads the version, and sends its token.
@@ -1163,6 +1220,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if s.isolation.Mode != "" {
 		out["isolation"] = s.isolation
 	}
+	out["degraded"] = s.llmProvidersDegraded()
+	out["provider_events"] = recentProviderDegradeEvents()
 	// Opt-in only (ARTEX_UPDATE_CHECK); off, this returns "" without any request.
 	if latest := updates.newerVersion(r.Context(), time.Now(), BuildVersion); latest != "" {
 		out["latest_version"] = latest
